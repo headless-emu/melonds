@@ -1,15 +1,20 @@
 # melonDS-AI
 
-This Windows x64 controller boots a raw .nds file at frame zero using the
+melonDS-AI is a standalone headless frontend for Windows x64. It supports
+frame stepping, button and stylus input, dual-screen PNG capture, persistent
+saves, and ARM9 and ARM7 debugging over standard input and output.
+
+It boots a raw .nds file at frame zero using the
 melonDS interpreter, software renderer, FreeBIOS and generated firmware.
 The DS clock starts at noon on 2000-01-01. The game waits between commands.
 
 ## Run
 
-From PowerShell in a writable folder, substitute your own ROM path.
+After building, run the following in PowerShell from the frontend directory.
+Substitute your own ROM path.
 
 ~~~powershell
-$exe = 'E:\Emu\melonDS-AI\melonDS-AI.exe'
+$exe = '.\build\melonDS-AI.exe'
 'advance 120','press START 3','advance 30','screenshot screens.png','quit' |
     & $exe 'D:\Games\game.nds'
 ~~~
@@ -49,7 +54,7 @@ The default root is `%LOCALAPPDATA%\melonDS-AI`. To use a separate profile,
 run the following command with a folder of your choice.
 
 ~~~powershell
-& $exe --home 'E:\Emu\melonDS-AI\test profiles' 'D:\Games\game.nds'
+& $exe --home '.\test profiles' 'D:\Games\game.nds'
 ~~~
 
 The controller identifies a ROM by its CRC32 and byte length. Renaming a
@@ -129,23 +134,30 @@ CMake fetches the pinned Capstone 5.0.6 source on the first build and
 links its ARM decoder statically. The core comes from a separate,
 unmodified checkout of
 [melonDS](https://github.com/melonDS-emu/melonDS/tree/068ef39083b4983819ee4ee25c748ff4be59f049).
-The local copy is in E:\Projects\melonDS. On a fresh machine, clone that
-revision next to this project or set -DMELONDS_ROOT to its directory.
-From the frontend directory run
+Clone the frontend and core into separate sibling directories. Use the
+directory names below so the two repositories stay distinct on Windows.
 
 ~~~powershell
+git clone https://github.com/headless-emu/melonds.git melonDS-AI
+git clone https://github.com/melonDS-emu/melonDS.git melonDS
+git -C melonDS checkout --detach 068ef39083b4983819ee4ee25c748ff4be59f049
+Set-Location melonDS-AI
 cmake -S . -B build -G 'MinGW Makefiles' -DCMAKE_BUILD_TYPE=Release '-DCMAKE_POLICY_VERSION_MINIMUM=3.5'
 cmake --build build --parallel 6
 ctest --test-dir build --output-on-failure
 ~~~
 
+If you already have the core elsewhere, pass its absolute path to CMake
+with the MELONDS_ROOT cache variable. For example, append
+-DMELONDS_ROOT=C:/src/melonDS to the configure command.
+
 Tests generate original DS programs in a temporary folder. They check
 input, screenshots, cross-process EEPROM and state persistence, profile
 locking, corrupted files, ARM and Thumb debugging, and Unicode paths.
-To verify the deployed binary run
+To test the executable directly, run
 
 ~~~powershell
-python smoke.py E:\Emu\melonDS-AI\melonDS-AI.exe
+python smoke.py .\build\melonDS-AI.exe
 ~~~
 
 The frontend links against melonDS by the melonDS team. See LICENSE for
