@@ -86,7 +86,6 @@ u64 FileWrite(const void*, u64, u64, FileHandle*) { return 0; }
 u64 FileWriteFormatted(FileHandle*, const char*, ...) { return 0; }
 u64 FileLength(FileHandle*) { return 0; }
 
-void WriteNDSSave(const u8*, u32, u32, u32, void*) {}
 void WriteGBASave(const u8*, u32, u32, u32, void*) {}
 void WriteFirmware(const Firmware&, u32, u32, void*) {}
 void WriteDateTime(int, int, int, int, int, int, void*) {}

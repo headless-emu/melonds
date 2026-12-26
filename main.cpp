@@ -1,6 +1,7 @@
 #include "screenshot.h"
+#include "debugger.h"
+#include <cstdlib>
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <cstring>
 #include <iomanip>
@@ -8,7 +9,7 @@
 #include <sstream>
 #include <string_view>
 
-namespace {
+namespace control {
 using namespace melonDS;
 namespace fs = std::filesystem;
 using std::string;
@@ -16,10 +17,13 @@ using std::runtime_error;
 
 constexpr char help[] =
     "frame | advance N | press BUTTON[+BUTTON] [N] | touch X Y [N] | "
-    "save SLOT | load SLOT | screenshot PATH.png | read8/16/32 ADDR | "
+    "save SLOT | load SLOT | profile | flush | screenshot PATH.png | read8/16/32 ADDR | "
+    "regs CPU | reg CPU REG [VALUE] | opcode CPU | disasm CPU [N [ADDR [arm|thumb]]] | peek CPU ADDR BITS | "
+    "step CPU [N] | break CPU ADDR | watch ADDR BYTES | points | delete ID | "
+    "clear | continue [N] | finish | "
     "write8/16/32 ADDR VALUE | quit";
 
-u32 number(std::string_view s, u32 max = UINT32_MAX) {
+u32 number(std::string_view s, u32 max) {
     int base = 10;
     if (s.substr(0, 2) == "0x" || s.substr(0, 2) == "0X") {
         base = 16;
@@ -49,7 +53,7 @@ u32 buttons(const string& names) {
     }
 }
 
-void boot(NDS& nds, const fs::path& path) {
+void boot(NDS& nds, const fs::path& path, Saves& saves, const fs::path& home) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) throw runtime_error("cannot open ROM");
     const std::streamoff size = file.tellg();
@@ -65,11 +69,13 @@ void boot(NDS& nds, const fs::path& path) {
         if (start < 512 || start >= size || length == 0 || length > size - start)
             throw runtime_error("invalid ROM program range");
     }
-    auto cart = NDSCart::ParseROM(std::move(data), u32(size));
+    saves.open(home, data.get(), u32(size));
+    auto cart = NDSCart::ParseROM(std::move(data), u32(size), &saves);
     if (!cart) throw runtime_error("invalid DS cartridge");
     nds.SetNDSCart(std::move(cart));
     if (!nds.CartInserted()) throw runtime_error("cartridge rejected");
     nds.Reset();
+    saves.restoreCartridge(nds);
     nds.NumFrames = nds.NumLagFrames = 0;
     nds.RTC.SetDateTime(2000, 1, 1, 12, 0, 0);
     nds.SetupDirectBoot(path.filename().u8string());
@@ -78,17 +84,8 @@ void boot(NDS& nds, const fs::path& path) {
 
 class Controller {
     NDS& ds;
-    std::array<std::unique_ptr<Savestate>, 10> slots;
-    bool rendered = false;
-
-    void advance(u32 count) {
-        for (u32 i = 0; i < count; ++i) {
-            ds.RunFrame();
-            ds.SPU.DrainOutput();
-            if (!ds.IsRunning()) throw runtime_error("emulator stopped");
-            rendered = true;
-        }
-    }
+    Saves& saves;
+    Debugger debug;
 
     string memory(const string& op, const std::vector<string>& args) {
         const bool write = op.substr(0, 5) == "write";
@@ -113,7 +110,7 @@ class Controller {
     }
 
 public:
-    explicit Controller(NDS& nds) : ds(nds) {}
+    Controller(NDS& nds, Saves& profile) : ds(nds), saves(profile), debug(nds, profile) {}
     string execute(const string& op, std::istringstream& line) {
         if (op == "screenshot") {
             string path;
@@ -122,7 +119,7 @@ public:
                 path = path.substr(1, path.size() - 2);
             auto out = fs::u8path(path);
             if (out.extension() != ".png") throw runtime_error("expected a .png path");
-            if (!rendered) throw runtime_error("advance before screenshot");
+            if (!debug.rendered) throw runtime_error("advance before screenshot");
             capture::screenshot(ds, out);
             return {};
         }
@@ -132,23 +129,15 @@ public:
         if (op == "frame" && args.empty()) return std::to_string(ds.NumFrames);
         if (op.rfind("read", 0) == 0 || op.rfind("write", 0) == 0) return memory(op, args);
         if ((op == "save" || op == "load") && args.size() == 1) {
-            auto& slot = slots[number(args[0], 9)];
-            if (op == "save") {
-                auto state = std::make_unique<Savestate>();
-                if (state->Error || !ds.DoSavestate(state.get()) || state->Error)
-                    throw runtime_error("cannot save state");
-                slot = std::move(state);
-            } else {
-                if (!slot) throw runtime_error("empty slot");
-                Savestate state(slot->Buffer(), slot->Length(), false);
-                if (state.Error || !ds.DoSavestate(&state) || state.Error)
-                    throw runtime_error("cannot load state");
-                ds.SetKeyMask(0xfff);
-                ds.ReleaseScreen();
-                rendered = false;
-            }
+            if (debug.inFrame()) throw runtime_error("mid-frame stop, run finish before save/load");
+            saves.slot(ds, number(args[0], 9), op == "save");
+            if (op == "load") debug.rendered = false;
+        } else if (op == "profile" && args.empty()) {
+            return saves.path();
+        } else if (op == "flush" && args.empty()) {
+            saves.flush(ds);
         } else if (op == "advance" && args.size() == 1) {
-            advance(number(args[0], 1000000));
+            return debug.advance(number(args[0], 1000000));
         } else if (op == "press" || op == "touch") {
             const size_t required = op == "press" ? 1 : 2;
             if (args.size() != required && args.size() != required + 1)
@@ -157,28 +146,34 @@ public:
             if (!count) throw runtime_error("hold must last at least one frame");
             if (op == "press") ds.SetKeyMask(0xfff ^ buttons(args[0]));
             else ds.TouchScreen(number(args[0], 255), number(args[1], 191));
-            advance(count);
-            ds.SetKeyMask(0xfff);
-            ds.ReleaseScreen();
-        } else throw runtime_error("unknown command or argument count (try help)");
+            struct Release {
+                NDS& ds;
+                ~Release() { ds.SetKeyMask(0xfff); ds.ReleaseScreen(); }
+            } release{ds};
+            return debug.advance(count);
+        } else return debug.command(op, args);
         return {};
     }
 };
-} // namespace
+} // namespace control
 
-#ifdef _WIN32
+using namespace control;
+
 int wmain(int argc, wchar_t** argv) {
-#else
-int main(int argc, char** argv) {
-#endif
-    if (argc != 2 || fs::path(argv[1]) == "--help") {
-        std::cout << "Usage: melonDS-AI game.nds\n" << help << '\n';
-        return argc == 2 ? 0 : 2;
+    const bool custom = argc > 1 && fs::path(argv[1]) == "--home";
+    const bool showHelp = argc == 2 && fs::path(argv[1]) == "--help";
+    if (argc != (custom ? 4 : 2) || showHelp) {
+        std::cout << "Usage: melonDS-AI [--home DIR] game.nds\n" << help << '\n';
+        return showHelp ? 0 : 2;
     }
     try {
+        const auto local = _wgetenv(L"LOCALAPPDATA");
+        const auto home = custom ? fs::path(argv[2]) :
+            (local ? fs::path(local) : fs::current_path()) / "melonDS-AI";
+        Saves saves;
         auto nds = std::make_unique<NDS>();
-        boot(*nds, fs::path(argv[1]));
-        Controller controller(*nds);
+        boot(*nds, fs::path(argv[argc-1]), saves, home);
+        Controller controller(*nds, saves);
         std::cout << "ready" << std::endl;
         bool errors = false;
         for (string input; std::getline(std::cin, input);) {
@@ -192,6 +187,7 @@ int main(int argc, char** argv) {
             }
             try {
                 const string value = controller.execute(op, line);
+                saves.flush(*nds);
                 std::cout << "ok" << (value.empty() ? "" : " ") << value << std::endl;
             } catch (const runtime_error& ex) {
                 std::cout << "error " << ex.what() << std::endl;
@@ -199,6 +195,7 @@ int main(int argc, char** argv) {
                 if (!nds->IsRunning()) break;
             }
         }
+        saves.flush(*nds);
         nds->Stop();
         return errors ? 1 : 0;
     } catch (const std::exception& ex) {
